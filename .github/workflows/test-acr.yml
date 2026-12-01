@@ -1,0 +1,39 @@
+name: Test ACR Connection
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test-acr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install skopeo
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+
+      - name: Verify Secrets & Test Push to Aliyun ACR
+        env:
+          ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+          ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+          ACR_REPO: sweb
+        run: |
+          set -e
+          for k in ACR_REGISTRY ACR_NAMESPACE ACR_USERNAME ACR_PASSWORD; do
+            if [ -z "${!k}" ]; then
+              echo "::error::Missing or empty secret: $k"
+              exit 1
+            fi
+          done
+
+          echo "1) Checking Docker Hub swerebench access..."
+          skopeo inspect --override-os linux --override-arch amd64 \
+            docker://docker.io/swerebench/sweb.eval.x86_64.fitnr_1776_visvalingamwyatt-6:latest >/dev/null
+          echo "Docker Hub swerebench OK!"
+
+          echo "2) Pushing tiny test image to Aliyun ACR..."
+          skopeo copy --override-os linux --override-arch amd64 --format v2s2 \
+            --dest-creds "${ACR_USERNAME}:${ACR_PASSWORD}" \
+            docker://docker.io/library/hello-world:latest \
+            "docker://${ACR_REGISTRY}/${ACR_NAMESPACE}/${ACR_REPO}:test-check"
+          echo "SUCCESS! Step 1 verified."
