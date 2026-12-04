@@ -1,0 +1,145 @@
+name: Sync R2E-Gym Wave3B Images to Aliyun ACR
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'images_r2e.tsv'
+      - '.github/workflows/sync_r2e.yml'
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Images per matrix worker"
+        required: false
+        default: "25"
+        type: string
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      batches: ${{ steps.make_batches.outputs.batches }}
+      total: ${{ steps.make_batches.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: make_batches
+        shell: python3 {0}
+        env:
+          BATCH_SIZE: ${{ inputs.batch_size || '25' }}
+        run: |
+          import json, math, os
+          from pathlib import Path
+
+          batch_size = max(1, int(os.environ.get("BATCH_SIZE", "25")))
+          lines = Path("images_r2e.tsv").read_text(encoding="utf-8").splitlines()[1:]
+          rows = [l.split("\t") for l in lines if len(l.split("\t")) >= 6]
+
+          n_batches = math.ceil(len(rows) / batch_size) if rows else 0
+          batches = [
+              {"batch_id": i, "offset": i * batch_size, "limit": batch_size}
+              for i in range(n_batches)
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"batches={json.dumps(batches)}\n")
+              fh.write(f"total={len(rows)}\n")
+          print(f"Planned {len(rows)} R2E-Gym images across {n_batches} batches (batch_size={batch_size}).")
+
+  sync:
+    needs: plan
+    if: ${{ needs.plan.outputs.total != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        batch: ${{ fromJson(needs.plan.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure skopeo is installed
+        run: |
+          if ! command -v skopeo >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq skopeo
+          fi
+          skopeo --version
+
+      - name: Sync R2E batch ${{ matrix.batch.batch_id }}
+        shell: python3 {0}
+        env:
+          OFFSET: ${{ matrix.batch.offset }}
+          LIMIT: ${{ matrix.batch.limit }}
+          ACR_REPO: ${{ secrets.ACR_REPO }}
+          ACR_USER: ${{ secrets.ACR_USER }}
+          ACR_PASS: ${{ secrets.ACR_PASS }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USER }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          import os, subprocess, sys, time
+          from pathlib import Path
+
+          acr_repo = os.environ.get("ACR_REPO", "").strip().rstrip("/")
+          acr_user = os.environ.get("ACR_USER", "").strip()
+          acr_pass = os.environ.get("ACR_PASS", "").strip()
+          if not acr_repo or not acr_user or not acr_pass:
+              print("ERROR: Missing ACR secrets.", file=sys.stderr)
+              sys.exit(1)
+
+          dh_user = os.environ.get("DOCKERHUB_USER", "").strip()
+          dh_token = os.environ.get("DOCKERHUB_TOKEN", "").strip()
+
+          offset = int(os.environ["OFFSET"])
+          limit = int(os.environ["LIMIT"])
+          lines = Path("images_r2e.tsv").read_text(encoding="utf-8").splitlines()[1:]
+          rows = [l.split("\t") for l in lines if len(l.split("\t")) >= 6]
+          batch = rows[offset : offset + limit]
+
+          synced, skipped, failed = 0, 0, []
+          for idx, split, bucket, iid, src_image, acr_tag in batch:
+              src_ref = src_image if ":" in src_image.rsplit("/", 1)[-1] else f"{src_image}:latest"
+              dest_ref = f"{acr_repo}:{acr_tag}"
+
+              chk = subprocess.run(
+                  ["skopeo", "inspect", "--raw", "--creds", f"{acr_user}:{acr_pass}", f"docker://{dest_ref}"],
+                  capture_output=True, text=True,
+              )
+              if chk.returncode == 0:
+                  print(f"[SKIP] ({idx}) {iid} -> {acr_tag} already in ACR", flush=True)
+                  skipped += 1
+                  continue
+
+              cmd = [
+                  "skopeo", "copy",
+                  "--override-os", "linux",
+                  "--override-arch", "amd64",
+                  "--retry-times", "3",
+                  "--dest-creds", f"{acr_user}:{acr_pass}",
+              ]
+              if dh_user and dh_token:
+                  cmd.extend(["--src-creds", f"{dh_user}:{dh_token}"])
+              cmd.extend([f"docker://docker.io/{src_ref}", f"docker://{dest_ref}"])
+
+              t0 = time.monotonic()
+              ok = False
+              last_err = ""
+              for attempt in range(1, 4):
+                  res = subprocess.run(cmd, capture_output=True, text=True)
+                  if res.returncode == 0:
+                      dt = time.monotonic() - t0
+                      print(f"[OK]   ({idx}) {iid} -> {acr_tag} ({dt:.1f}s)", flush=True)
+                      synced += 1
+                      ok = True
+                      break
+                  last_err = (res.stderr or res.stdout).strip()[-400:]
+                  print(f"[RETRY {attempt}/3] {iid}: {last_err}", flush=True)
+                  time.sleep(10 * attempt)
+              if not ok:
+                  print(f"[FAIL] ({idx}) {iid}: {last_err}", flush=True)
+                  failed.append((idx, iid, last_err))
+
+          print(f"\nBatch summary: synced={synced}, skipped={skipped}, failed={len(failed)}", flush=True)
+          if failed:
+              for idx, iid, err in failed:
+                  print(f"  FAILED [{idx}] {iid}: {err}", file=sys.stderr)
+              sys.exit(1)
